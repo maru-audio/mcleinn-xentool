@@ -12,6 +12,7 @@
 //! GET  /api/files      → layout files of the same kind
 //! POST /api/load       → switch to another layout file
 //! POST /api/import     → take another layout file over (`ImportResponse`)
+//! POST /api/note-names → names of pitches from the xenharm sidecar (`NoteNamesResponse`)
 //!
 //! The editor is device agnostic. The keyboard comes from the central definition:
 //! `LayoutKind::of_path` gives the kind of the open file and `geometry::layout_geometry`
@@ -289,8 +290,55 @@ fn json_body<T: serde::de::DeserializeOwned>(request: &rouille::Request) -> Resu
     rouille::input::json_input(request).map_err(|e| Response::text(format!("invalid json: {e}")).with_status_code(400))
 }
 
+/// What the editor asks for to label keys with note names: pitches in steps of `edo` above C0.
+#[derive(Debug, Deserialize)]
+struct NoteNamesRequest {
+    edo: i32,
+    pitches: Vec<i32>,
+}
+
+/// `names`: pitch -> name with octave ("C4", "C#4", "^Eb3"), as xenharmlib spells it. `available`
+/// is false when the sidecar does not answer; `error` then says why, and `names` is empty.
+#[derive(Debug, Serialize, Default, PartialEq)]
+pub struct NoteNamesResponse {
+    pub available: bool,
+    pub names: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The sidecar's answer (`{"results": {"48": {"short": "C4", ...}}}`) as the editor's.
+fn note_names_from(body: &serde_json::Value) -> NoteNamesResponse {
+    let mut names = std::collections::BTreeMap::new();
+    if let Some(results) = body.get("results").and_then(|r| r.as_object()) {
+        for (pitch, entry) in results {
+            if let Some(short) = entry.get("short").and_then(|s| s.as_str()) {
+                names.insert(pitch.clone(), short.to_string());
+            }
+        }
+    }
+    NoteNamesResponse { available: true, names, error: None }
+}
+
+fn note_names(xenharm_url: &str, req: &NoteNamesRequest) -> NoteNamesResponse {
+    let url = format!("{}/v1/note-names", xenharm_url.trim_end_matches('/'));
+    let asked = ureq::post(&url)
+        // the sidecar builds a tuning's notation on first use, which takes several seconds
+        .timeout(std::time::Duration::from_secs(30))
+        .send_json(serde_json::json!({ "edo": req.edo, "pitches": &req.pitches }));
+    match asked.map_err(|e| e.to_string()).and_then(|r| r.into_json::<serde_json::Value>().map_err(|e| e.to_string())) {
+        Ok(body) => note_names_from(&body),
+        Err(e) => NoteNamesResponse {
+            available: false,
+            names: Default::default(),
+            error: Some(format!("the xenharm service at {xenharm_url} does not answer ({})",
+                                if e.contains("timed out") || e.contains("10060") { "timed out" } else { "no connection" })),
+        },
+    }
+}
+
 /// Run the editor HTTP server on the given port. Blocks forever.
-pub fn run_edit_server(file: PathBuf, port: u16, open_browser: bool) -> Result<()> {
+pub fn run_edit_server(file: PathBuf, port: u16, open_browser: bool, xenharm_url: String) -> Result<()> {
     let editor = Editor::open(file)?;
     let url = format!("http://localhost:{port}");
     println!("xentool edit: serving {} ({} layout, {} geometry)", editor.path().display(), editor.kind().ext(), editor.geometry_info().name);
@@ -338,6 +386,13 @@ pub fn run_edit_server(file: PathBuf, port: u16, open_browser: bool) -> Result<(
                     Err(e) => Response::text(format!("not saved: {e:#}")).with_status_code(400),
                 }
             }
+            ("POST", "/api/note-names") => {
+                let req: NoteNamesRequest = match json_body(request) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                Response::json(&note_names(&xenharm_url, &req))
+            }
             ("POST", "/api/import") => {
                 let req: ImportRequest = match json_body(request) {
                     Ok(v) => v,
@@ -356,6 +411,26 @@ pub fn run_edit_server(file: PathBuf, port: u16, open_browser: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_names_take_the_short_name_of_each_pitch() {
+        let body = serde_json::json!({"edo": 12, "results": {
+            "48": {"short": "C4", "unicode": "C4", "alts": []},
+            "49": {"short": "C#4", "unicode": "C4", "alts": [{"short": "Db4", "unicode": "x"}]},
+            "50": {"unicode": "no short name"}}});
+        let got = note_names_from(&body);
+        assert!(got.available && got.error.is_none());
+        assert_eq!(got.names.get("48").map(String::as_str), Some("C4"));
+        assert_eq!(got.names.get("49").map(String::as_str), Some("C#4"));
+        assert!(!got.names.contains_key("50"));
+    }
+
+    #[test]
+    fn note_names_say_when_the_service_does_not_answer() {
+        let got = note_names("http://127.0.0.1:9", &NoteNamesRequest { edo: 12, pitches: vec![48] });
+        assert!(!got.available && got.names.is_empty());
+        assert!(got.error.unwrap().contains("does not answer"));
+    }
     use crate::layout_text::PadDto;
     use crate::wooting::wtn::{Wtn, parse_wtn};
     use std::collections::{BTreeMap, HashMap, HashSet};

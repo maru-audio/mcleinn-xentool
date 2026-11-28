@@ -253,6 +253,10 @@ pub enum Commands {
         /// Auto-open the editor URL in the default browser after the server starts.
         #[arg(long)]
         open: bool,
+        /// URL of the optional `xenharm_service` sidecar, which gives the note names
+        /// the editor can show on the keys ("Names"). Without it that view shows numbers.
+        #[arg(long, default_value = crate::hud::xenharm::DEFAULT_URL)]
+        xenharm_url: String,
     },
     /// Set the color of a non-pad control (encoder, button, slider).
     Control {

@@ -43,7 +43,10 @@ let selection = new Set();
 let hoveredPad = null;
 let importState = null;  // { pads, tx, ty, rot, scope: 'global'|boardName }
 let viewMode = 'combined';  // 'combined' | 'individual'
-let displayMode = 'virtual';  // 'virtual' (key/chan) | 'absolute' (single integer pitch)
+let displayMode = 'virtual';  // 'virtual' (key/chan) | 'absolute' (single integer pitch) | 'names' (note name with octave)
+// Note names from the xenharm sidecar, asked through POST /api/note-names: edo -> Map(pitch -> "C#4").
+const noteNames = new Map();
+const noteNamesAsked = new Set();   // "edo:pitch" already asked for, so a pitch without a name is not asked again
 let dirty = false;
 let currentLayoutName = '';
 
@@ -195,6 +198,7 @@ function outlineEl(shape, ox, oy, inset, cls) {
 }
 
 function renderBoards() {
+  if (displayMode === 'names') fetchNoteNames();
   boardsEl.innerHTML = '';
   boardsEl.classList.toggle('vertical-stack', viewMode === 'individual' && cells.some(c => c.outline));
   boardsEl.classList.toggle('combined', viewMode === 'combined');
@@ -436,14 +440,50 @@ document.getElementById('viewModeToggle').addEventListener('click', (e) => {
     viewMode === 'combined' ? '' : 'none';
 });
 
-// Display mode toggle (Virtual key/chan / Absolute pitch integer). Same pattern.
+// Display mode toggle: Virtual key/chan -> Absolute pitch integer -> Names (note name with octave) -> Virtual.
+const DISPLAY_MODES = ['virtual', 'absolute', 'names'];
+const DISPLAY_LABELS = { virtual: 'Virtual', absolute: 'Absolute', names: 'Names' };
 document.getElementById('displayModeToggle').addEventListener('click', (e) => {
   const btn = e.currentTarget;
-  displayMode = (btn.dataset.mode === 'virtual') ? 'absolute' : 'virtual';
+  displayMode = DISPLAY_MODES[(DISPLAY_MODES.indexOf(btn.dataset.mode) + 1) % DISPLAY_MODES.length];
   btn.dataset.mode = displayMode;
-  btn.textContent = displayMode === 'virtual' ? 'Virtual' : 'Absolute';
+  btn.textContent = DISPLAY_LABELS[displayMode];
   renderBoards();
 });
+
+// Ask for the names of every pitch on the keyfield that has none yet, then draw again. Called from
+// renderBoards in Names mode; a pitch is asked for once, so a tuning xenharm cannot name stays on numbers.
+async function fetchNoteNames() {
+  const edo = currentEdo();
+  if (edo === null || !layout) return;
+  const want = new Set();
+  for (const pads of Object.values(layout.boards || {})) {
+    for (const pad of Object.values(pads || {})) {
+      if (!pad || pad.chan === 0) continue;
+      const p = XenCore.pitchOf(pad, edo, layout.pitch_offset);
+      if (Number.isFinite(p) && !noteNamesAsked.has(`${edo}:${p}`)) want.add(p);
+    }
+  }
+  if (!want.size) return;
+  for (const p of want) noteNamesAsked.add(`${edo}:${p}`);
+  const forget = () => { for (const p of want) noteNamesAsked.delete(`${edo}:${p}`); };   // ask again next time
+  try {
+    const res = await fetch('/api/note-names', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ edo, pitches: [...want] }) });
+    const data = await res.json();
+    if (!data.available) {
+      forget();
+      setStatus(`Names: ${data.error || 'not available'}. Showing pitch numbers; start xenharm_service and click through to Names again.`);
+      return;
+    }
+    if (!noteNames.has(edo)) noteNames.set(edo, new Map());
+    for (const [p, name] of Object.entries(data.names)) noteNames.get(edo).set(Number(p), name);
+    if (displayMode === 'names') renderBoards();
+  } catch (err) {
+    forget();
+    setStatus(`Names: ${err}`);
+  }
+}
 
 // ---- Import flow ----
 //
@@ -593,8 +633,13 @@ function currentEdo() {
 // display toggle. A key that is off (chan 0) shows "–".
 function padLabel(padInfo) {
   if (padInfo.chan === 0) return '–';
-  if (displayMode === 'absolute' && currentEdo() !== null) {
-    return String(XenCore.pitchOf(padInfo, currentEdo(), layout.pitch_offset));
+  if (displayMode !== 'virtual' && currentEdo() !== null) {
+    const pitch = XenCore.pitchOf(padInfo, currentEdo(), layout.pitch_offset);
+    if (displayMode === 'names') {
+      const name = noteNames.get(currentEdo())?.get(pitch);
+      if (name) return name;                 // else the number, until the name arrives or if there is none
+    }
+    return String(pitch);
   }
   return `${padInfo.key}/${padInfo.chan}`;
 }

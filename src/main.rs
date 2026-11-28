@@ -160,8 +160,8 @@ fn main() -> Result<()> {
         Commands::Geometry { name, boards, out, no_open } => {
             cmd_geometry(name, boards, out, !no_open)
         }
-        Commands::Edit { file, port, open } => {
-            edit::run_edit_server(layouts::resolve_layout_path(&file), port, open)
+        Commands::Edit { file, port, open, xenharm_url } => {
+            edit::run_edit_server(layouts::resolve_layout_path(&file), port, open, xenharm_url)
         }
         Commands::Control {
             control,
