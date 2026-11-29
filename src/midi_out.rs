@@ -136,6 +136,19 @@ impl HwMidiOut {
                                 duration: 0,
                             },
                         ),
+                        // polyphonic aftertouch: the pressure of each held key (openxen,
+                        // Wooting). Without this arm it fell to `_` and was dropped on Linux,
+                        // so a synth on the Pi never got any pressure.
+                        0xA0 => Event::new(
+                            EventType::Keypress,
+                            &EvNote {
+                                channel: ch,
+                                note: msg[1],
+                                velocity: msg[2],
+                                off_velocity: 0,
+                                duration: 0,
+                            },
+                        ),
                         0xB0 => Event::new(
                             EventType::Controller,
                             &EvCtrl {
