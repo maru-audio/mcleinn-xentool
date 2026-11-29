@@ -241,10 +241,14 @@ s.waitForBoot({
     ~midiAvailable = try {
         MIDIClient.init;
         if(~midiMatch.isNil) { MIDIIn.connectAll } {
-            // only the keyboard meant for this instrument; others belong to other synths
-            MIDIClient.sources.do { |src, i|
+            // only the keyboard meant for this instrument; others belong to other synths.
+            // Always onto input port 0, as mpe_tanpura_xentool.scd does: sclang opens one input
+            // port per source but at most 16 on Linux, so connecting source i to port i failed
+            // ("_ConnectMIDIIn ... Index out of range") whenever the keyboard's source came after
+            // the 16th - e.g. on a Patchbox where another sclang had started first.
+            MIDIClient.sources.do { |src|
                 if(src.device.containsi(~midiMatch) or: { src.name.containsi(~midiMatch) }) {
-                    MIDIIn.connect(i, src);
+                    MIDIIn.connect(0, src);
                     "MIDI from \"%\" / \"%\"".format(src.device, src.name).postln;
                 };
             };
