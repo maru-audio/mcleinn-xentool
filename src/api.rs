@@ -28,6 +28,18 @@
 //!                             sent); `pins` (optional) replaces the pinning the serve loop
 //!                             uses for modules that connect later. 501 on a backend with a
 //!                             fixed board order. Used by `xentool boards`.
+//! - `GET  /api/pressure?seconds=S`  pressure (aftertouch) values sent to the synth in the
+//!                             last S seconds (default 10, at most 60): `{"now_us", "samples":
+//!                             [[t_us, board, key, value], ..]}`, oldest first; t_us and now_us
+//!                             on the same clock. Kept only as they are sent; empty on a
+//!                             backend that does not record them (only openxen so far)
+//! - `GET  /api/play`          how strokes become velocity and pressure (`PlaySettings`:
+//!                             velocity source and curve, aftertouch mode, speeds, press
+//!                             depth) with the choices there are. 501 on a backend that cannot
+//!                             change them while serving (only openxen can so far)
+//! - `POST /api/play`          `{"aftertouch_mode": "depth", "velocity_profile": "linear", ..}`:
+//!                             change some of them while serving (checked, then applied
+//!                             between scans; not written to the settings file)
 //!
 //! The description is backend-neutral: every key has an address (board, key), a position in
 //! the geometry's shared hex lattice (board shifts already applied) and a pitch. Clients
@@ -53,6 +65,11 @@ use crate::hud::chordnam;
 
 /// Events kept for clients to fetch; a client further behind is told it missed some.
 const EVENT_LOG: usize = 4096;
+/// Pressure values kept for `/api/pressure` (a few per key and 4 ms at most: about a minute
+/// of hard playing; ~1 MB).
+const PRESSURE_LOG: usize = 60_000;
+/// Longest look back of one `/api/pressure` request.
+const PRESSURE_MAX_S: f64 = 60.0;
 /// Longest wait of one `/api/events` request.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
@@ -236,6 +253,68 @@ pub enum Command {
     /// Move connected devices to other boards (`assign`: serial → board) and, if given,
     /// replace the pinning used for devices that connect later (`pins`).
     Boards { assign: Vec<(String, u8)>, pins: Option<Vec<(String, u8)>> },
+    /// Change how strokes become velocity and pressure (`POST /api/play`), checked already.
+    Play(PlayChange),
+}
+
+/// How the keyboard turns strokes into velocity and pressure, with the choices there are;
+/// published by a backend that can change it while serving (`GET /api/play`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PlaySettings {
+    /// What the note-on velocity measures: "speed" (how fast the key goes down) or "depth".
+    pub velocity_source: String,
+    pub velocity_sources: Vec<String>,
+    /// The curve from measured stroke to velocity.
+    pub velocity_profile: String,
+    pub velocity_profiles: Vec<String>,
+    /// What happens while a key is held: "off", "speed-mapped", "peak-mapped", "depth".
+    pub aftertouch_mode: String,
+    pub aftertouch_modes: Vec<String>,
+    /// Key speed (travel per second) that gives velocity 127.
+    pub velocity_speed_max: f32,
+    /// Key speed that gives full pressure in "speed-mapped".
+    pub aftertouch_speed_max: f32,
+    /// Key depth (0..1) at which a note starts.
+    pub press_threshold: f32,
+}
+
+/// A change of the play settings: only the fields given change.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayChange {
+    pub velocity_source: Option<String>,
+    pub velocity_profile: Option<String>,
+    pub aftertouch_mode: Option<String>,
+    pub velocity_speed_max: Option<f32>,
+    pub aftertouch_speed_max: Option<f32>,
+    pub press_threshold: Option<f32>,
+}
+
+impl PlayChange {
+    /// Check against the published settings; Err = why not.
+    pub fn check(&self, now: &PlaySettings) -> Result<(), String> {
+        fn one_of(what: &str, v: &Option<String>, choices: &[String]) -> Result<(), String> {
+            match v {
+                Some(v) if !choices.iter().any(|c| c == v) => Err(format!("{what} '{v}' is not one of: {}", choices.join(", "))),
+                _ => Ok(()),
+            }
+        }
+        fn within(what: &str, v: Option<f32>, lo: f32, hi: f32) -> Result<(), String> {
+            match v {
+                Some(v) if !(lo..=hi).contains(&v) => Err(format!("{what} {v} is not between {lo} and {hi}")),
+                _ => Ok(()),
+            }
+        }
+        if *self == PlayChange::default() {
+            return Err("nothing to change: give at least one field of GET /api/play".into());
+        }
+        one_of("velocity_source", &self.velocity_source, &now.velocity_sources)?;
+        one_of("velocity_profile", &self.velocity_profile, &now.velocity_profiles)?;
+        one_of("aftertouch_mode", &self.aftertouch_mode, &now.aftertouch_modes)?;
+        within("velocity_speed_max", self.velocity_speed_max, 1.0, 1000.0)?;
+        within("aftertouch_speed_max", self.aftertouch_speed_max, 1.0, 1000.0)?;
+        within("press_threshold", self.press_threshold, 0.02, 0.9)
+    }
 }
 
 #[derive(Deserialize)]
@@ -460,6 +539,12 @@ struct Inner {
     layouts: Mutex<LayoutState>,
     /// Number of boards devices can be moved between while serving; None = fixed order.
     reassign: Mutex<Option<u8>>,
+    /// The play settings, if this backend can change them while serving.
+    play: Mutex<Option<PlaySettings>>,
+    /// Pressure (aftertouch) values as sent to the synth: (µs since the hub started, board,
+    /// key, value). Written from the serve loop with `try_lock` only, never waited for.
+    pressure: Mutex<VecDeque<(u64, u8, u8, u8)>>,
+    started: Instant,
     setup: Mutex<Arc<Setup>>,
     held: Mutex<BTreeSet<(u8, u8)>>,
     log: Mutex<EventLog>,
@@ -481,6 +566,9 @@ impl ApiHub {
             refused: Mutex::new(Vec::new()),
             layouts: Mutex::new(LayoutState::default()),
             reassign: Mutex::new(None),
+            play: Mutex::new(None),
+            pressure: Mutex::new(VecDeque::new()),
+            started: Instant::now(),
             setup: Mutex::new(Arc::new(setup)),
             held: Mutex::new(BTreeSet::new()),
             log: Mutex::new(EventLog::default()),
@@ -523,6 +611,52 @@ impl ApiHub {
             reassigned(&current, assign, max).map_err(|e| (400, e))?;
         }
         if self.queue(cmd) { Ok(()) } else { Err((503, "serve loop has stopped".into())) }
+    }
+
+    /// A pressure value went to the synth for (board, key). Called from the serve loop: never
+    /// waits; if a request is just reading the log, this value is skipped.
+    pub fn record_pressure(&self, board: u8, key: u8, value: u8) {
+        let t_us = self.inner.started.elapsed().as_micros() as u64;
+        if let Ok(mut log) = self.inner.pressure.try_lock() {
+            if log.len() >= PRESSURE_LOG {
+                log.pop_front();
+            }
+            log.push_back((t_us, board, key, value));
+        }
+    }
+
+    /// Pressure values of the last `seconds` (at most a minute), oldest first, with the
+    /// clock they are measured on: `{"now_us", "samples": [[t_us, board, key, value], ..]}`.
+    pub fn pressure_json(&self, seconds: f64) -> serde_json::Value {
+        let now_us = self.inner.started.elapsed().as_micros() as u64;
+        let since = now_us.saturating_sub((seconds.clamp(0.0, PRESSURE_MAX_S) * 1e6) as u64);
+        // copy under the lock, build the JSON after it: the serve loop is kept out briefly only
+        let samples: Vec<(u64, u8, u8, u8)> = {
+            let log = self.inner.pressure.lock().unwrap();
+            let first = log.partition_point(|s| s.0 < since);
+            log.range(first..).copied().collect()
+        };
+        serde_json::json!({ "now_us": now_us, "samples": samples.iter().map(|s| [s.0, s.1 as u64, s.2 as u64, s.3 as u64]).collect::<Vec<_>>() })
+    }
+
+    /// The play settings now in force (at start and after each change): `/api/play` serves
+    /// them. A backend that never calls this answers 501 there.
+    pub fn set_play(&self, play: PlaySettings) {
+        *self.inner.play.lock().unwrap() = Some(play);
+    }
+
+    fn play_json(&self) -> Option<serde_json::Value> {
+        self.inner.play.lock().unwrap().as_ref().map(|p| serde_json::to_value(p).unwrap_or_default())
+    }
+
+    /// Check a change of the play settings and queue it. Err = (status, why).
+    fn request_play(&self, change: PlayChange) -> Result<(), (u16, String)> {
+        let now = self.inner.play.lock().unwrap().clone();
+        let Some(now) = now else {
+            return Err((501, format!("the {} backend cannot change its play settings while serving", self.setup().backend)));
+        };
+        change.check(&now).map_err(|e| (400, e))?;
+        if self.queue(Command::Play(change)) { Ok(()) } else { Err((503, "serve loop has stopped".into())) }
     }
 
     /// Layout files next to `file` (same extension) become switchable.
@@ -846,6 +980,29 @@ fn handle(request: &rouille::Request, hub: &ApiHub) -> Response {
                 },
             }
         }
+        ("GET", "/api/pressure") => {
+            let seconds = request.get_param("seconds").and_then(|s| s.parse::<f64>().ok()).unwrap_or(10.0);
+            Response::json(&hub.pressure_json(seconds))
+        }
+        ("GET", "/api/play") => match hub.play_json() {
+            Some(p) => Response::json(&p),
+            None => Response::json(&serde_json::json!({ "error": format!("the {} backend cannot change its play settings while serving", hub.setup().backend) }))
+                .with_status_code(501),
+        },
+        ("POST", "/api/play") => {
+            let body = match body_of(request) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let change = match serde_json::from_slice::<PlayChange>(&body) {
+                Ok(c) => c,
+                Err(e) => return bad_request(&e.to_string()),
+            };
+            match hub.request_play(change) {
+                Ok(()) => Response::json(&serde_json::json!({ "ok": true })),
+                Err((status, e)) => Response::json(&serde_json::json!({ "error": e })).with_status_code(status),
+            }
+        }
         ("GET", "/api/boards") => Response::json(&hub.boards_json()),
         ("POST", "/api/boards") => {
             let body = match body_of(request) {
@@ -1147,6 +1304,70 @@ mod tests {
         assert!(parse_midi(br#"{"notes":[{"channel":17,"note":76}]}"#).is_err());
         assert!(parse_midi(br#"{"notes":[{"channel":10,"note":200}]}"#).unwrap_err().contains("note"));
         assert!(parse_midi(br#"{}"#).is_err());
+    }
+
+    #[test]
+    fn pressure_values_are_kept_and_served_by_age() {
+        let g = crate::geometry::geometry_by_name("lumatone", 1).unwrap();
+        let (hub, _commands) = ApiHub::new(build_setup("openxen", &g, "x", 31, &cells(&[0]), &[0]));
+        let port = spawn(hub.clone(), 0).unwrap();
+        let get = |p: &str| -> serde_json::Value { ureq::get(&format!("http://127.0.0.1:{port}{p}")).call().unwrap().into_json().unwrap() };
+        assert_eq!(get("/api/pressure")["samples"], serde_json::json!([]));
+        hub.record_pressure(0, 5, 40);
+        hub.record_pressure(0, 5, 90);
+        hub.record_pressure(2, 7, 127);
+        let p = get("/api/pressure?seconds=5");
+        let s = p["samples"].as_array().unwrap();
+        assert_eq!(s.iter().map(|x| (x[1].as_u64().unwrap(), x[2].as_u64().unwrap(), x[3].as_u64().unwrap())).collect::<Vec<_>>(),
+                   vec![(0, 5, 40), (0, 5, 90), (2, 7, 127)]);
+        assert!(s.iter().all(|x| x[0].as_u64().unwrap() <= p["now_us"].as_u64().unwrap()), "same clock, oldest first");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(get("/api/pressure?seconds=0.01")["samples"], serde_json::json!([]), "older than asked: left out");
+        // the log is bounded
+        for i in 0..(PRESSURE_LOG + 10) {
+            hub.record_pressure(1, 1, (i % 128) as u8);
+        }
+        assert_eq!(hub.inner.pressure.lock().unwrap().len(), PRESSURE_LOG);
+    }
+
+    #[test]
+    fn play_settings_are_served_checked_and_queued() {
+        let g = crate::geometry::geometry_by_name("lumatone", 1).unwrap();
+        let (hub, commands) = ApiHub::new(build_setup("openxen", &g, "x", 31, &cells(&[0]), &[0]));
+        let port = spawn(hub.clone(), 0).unwrap();
+        let url = |p: &str| format!("http://127.0.0.1:{port}{p}");
+        let post = |body: &str| ureq::post(&url("/api/play")).send_string(body);
+
+        // a backend that never published its play settings cannot change them
+        assert!(matches!(ureq::get(&url("/api/play")).call(), Err(ureq::Error::Status(501, _))));
+        assert!(matches!(post(r#"{"aftertouch_mode":"off"}"#), Err(ureq::Error::Status(501, _))));
+
+        hub.set_play(PlaySettings {
+            velocity_source: "speed".into(),
+            velocity_sources: vec!["speed".into(), "depth".into()],
+            velocity_profile: "linear".into(),
+            velocity_profiles: vec!["linear".into(), "gamma=1.6".into()],
+            aftertouch_mode: "off".into(),
+            aftertouch_modes: vec!["off".into(), "speed-mapped".into(), "peak-mapped".into(), "depth".into()],
+            velocity_speed_max: 60.0,
+            aftertouch_speed_max: 100.0,
+            press_threshold: 0.1,
+        });
+        let p: serde_json::Value = ureq::get(&url("/api/play")).call().unwrap().into_json().unwrap();
+        assert_eq!((p["aftertouch_mode"].as_str(), p["velocity_profiles"][1].as_str()), (Some("off"), Some("gamma=1.6")));
+
+        // wrong names, numbers out of range, unknown fields and empty changes are refused, nothing queued
+        for bad in [r#"{"aftertouch_mode":"loud"}"#, r#"{"velocity_profile":"cubic"}"#, r#"{"press_threshold":1.5}"#,
+                    r#"{"velocity_speed_max":0}"#, r#"{"colour":"red"}"#, r#"{}"#] {
+            assert!(matches!(post(bad), Err(ureq::Error::Status(400, _))), "{bad}");
+        }
+        assert!(commands.try_recv().is_err());
+
+        post(r#"{"aftertouch_mode":"depth","velocity_profile":"gamma=1.6"}"#).unwrap();
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            Command::Play(PlayChange { aftertouch_mode: Some("depth".into()), velocity_profile: Some("gamma=1.6".into()), ..Default::default() })
+        );
     }
 
     #[test]

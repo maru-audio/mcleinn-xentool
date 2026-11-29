@@ -336,8 +336,8 @@ impl ApiLink {
                         None => PathBuf::from(file),
                     });
                 }
-                // refused by the hub (501): the board order of this backend is fixed
-                Command::Boards { .. } => {}
+                // refused by the hub (501): fixed board order; play settings not over the API
+                Command::Boards { .. } | Command::Play(_) => {}
                 Command::Midi { notes } => {
                     if tunings.is_some() {
                         for n in &notes {

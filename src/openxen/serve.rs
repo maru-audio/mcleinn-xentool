@@ -79,15 +79,65 @@ pub fn key_params(s: &OpenxenSettings) -> KeyParams {
         velocity_source: if s.velocity_source.eq_ignore_ascii_case("depth") { VelocitySource::Depth } else { VelocitySource::Speed },
         velocity_speed_max: s.velocity_speed_max,
         speed_span_us: (s.speed_span_ms.max(0.0) * 1000.0) as u64,
-        aftertouch_mode: match s.aftertouch_mode.to_ascii_lowercase().as_str() {
-            "speed-mapped" | "speed" => AftertouchMode::SpeedMapped,
-            "peak-mapped" | "peak" => AftertouchMode::PeakMapped,
-            "depth" => AftertouchMode::Depth,
-            _ => AftertouchMode::Off,
-        },
+        aftertouch_mode: aftertouch_from_name(&s.aftertouch_mode),
         aftertouch_delta: s.aftertouch_delta,
         aftertouch_speed_max: s.aftertouch_speed_max,
     }
+}
+
+fn aftertouch_from_name(name: &str) -> AftertouchMode {
+    match name.to_ascii_lowercase().as_str() {
+        "speed-mapped" | "speed" => AftertouchMode::SpeedMapped,
+        "peak-mapped" | "peak" => AftertouchMode::PeakMapped,
+        "depth" => AftertouchMode::Depth,
+        _ => AftertouchMode::Off,
+    }
+}
+
+/// The play settings in force, with the choices, for `GET /api/play`.
+pub fn play_settings(p: &KeyParams, profile: &VelocityProfile) -> crate::api::PlaySettings {
+    crate::api::PlaySettings {
+        velocity_source: p.velocity_source.name().to_string(),
+        velocity_sources: vec!["speed".into(), "depth".into()],
+        velocity_profile: profile.name(),
+        velocity_profiles: default_velocity_profiles().iter().map(|v| v.name()).collect(),
+        aftertouch_mode: p.aftertouch_mode.name().to_string(),
+        aftertouch_modes: [AftertouchMode::Off, AftertouchMode::SpeedMapped, AftertouchMode::PeakMapped, AftertouchMode::Depth]
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect(),
+        velocity_speed_max: p.velocity_speed_max,
+        aftertouch_speed_max: p.aftertouch_speed_max,
+        press_threshold: p.press_threshold,
+    }
+}
+
+/// Apply a change asked for over the API (already checked against the choices). Returns
+/// true when the aftertouch mode changed: held notes are then released, since the new mode
+/// ends notes by other rules.
+pub fn apply_play(p: &mut KeyParams, profile: &mut VelocityProfile, c: &crate::api::PlayChange) -> bool {
+    if let Some(s) = &c.velocity_source {
+        p.velocity_source = if s.eq_ignore_ascii_case("depth") { VelocitySource::Depth } else { VelocitySource::Speed };
+    }
+    if let Some(name) = &c.velocity_profile {
+        if let Some(v) = default_velocity_profiles().into_iter().find(|v| &v.name() == name) {
+            *profile = v;
+        }
+    }
+    let before = p.aftertouch_mode;
+    if let Some(m) = &c.aftertouch_mode {
+        p.aftertouch_mode = aftertouch_from_name(m);
+    }
+    if let Some(v) = c.velocity_speed_max {
+        p.velocity_speed_max = v;
+    }
+    if let Some(v) = c.aftertouch_speed_max {
+        p.aftertouch_speed_max = v;
+    }
+    if let Some(v) = c.press_threshold {
+        p.press_threshold = v;
+    }
+    p.aftertouch_mode != before
 }
 
 // --- LEDs ---
@@ -295,6 +345,8 @@ struct ApiLink {
     layout_request: Option<String>,
     /// A board reassignment (and/or new pinning) the API asked for; the serve loop takes it.
     boards_request: Option<BoardsRequest>,
+    /// Changes of the play settings the API asked for, in order; the serve loop takes them.
+    play_requests: Vec<crate::api::PlayChange>,
 }
 
 struct BoardsRequest {
@@ -312,7 +364,7 @@ impl ApiLink {
         hub.allow_reassign(MAX_BOARDS);
         let port = crate::api::spawn(hub.clone(), port)?;
         eprintln!("xentool API: listening on http://127.0.0.1:{port}/ (this machine only)");
-        Ok(Self { hub, rx, geometry, cells, layout, edo, pitch_offset: wtn.pitch_offset, started, overlay: Default::default(), notes: Default::default(), layout_request: None, boards_request: None })
+        Ok(Self { hub, rx, geometry, cells, layout, edo, pitch_offset: wtn.pitch_offset, started, overlay: Default::default(), notes: Default::default(), layout_request: None, boards_request: None, play_requests: Vec::new() })
     }
 
     /// Another layout was loaded: new key description, and the overlay (which belonged to
@@ -382,6 +434,7 @@ impl ApiLink {
                 }
                 Command::Layout { name } => self.layout_request = Some(name),
                 Command::Boards { assign, pins } => self.boards_request = Some(BoardsRequest { assign, pins }),
+                Command::Play(change) => self.play_requests.push(change),
                 Command::Midi { notes } => {
                     for n in &notes {
                         self.notes.raw_on(n, Instant::now(), midi);
@@ -444,6 +497,9 @@ fn apply(action: Action, m: &mut Module, key: usize, wtn: &Wtn, midi: &mut MidiO
         Action::Pressure { value } => {
             if let Some((ch, note)) = m.sounding[key] {
                 midi.send([0xA0 | ch, note, value & 0x7F]);
+                if let Some(a) = api {
+                    a.hub.record_pressure(m.board, key as u8, value & 0x7F);    // never waits
+                }
             }
         }
     }
@@ -560,9 +616,10 @@ pub fn cmd_serve_ltn(
         thread::spawn(move || crate::settings::store_last_layout(crate::layouts::LayoutKind::Otn, &p));
     }
 
-    let params = key_params(&settings);
+    // mutable: the API can change them while serving (`/api/play`)
+    let mut params = key_params(&settings);
     let profiles = default_velocity_profiles();
-    let profile: VelocityProfile = profiles.get(settings.velocity_profile).cloned().unwrap_or(VelocityProfile::Linear);
+    let mut profile: VelocityProfile = profiles.get(settings.velocity_profile).cloned().unwrap_or(VelocityProfile::Linear);
 
     let mut modules: HashMap<Arc<str>, Module> = HashMap::new();
     let mut boards: BTreeMap<u8, Arc<str>> = BTreeMap::new();
@@ -575,6 +632,7 @@ pub fn cmd_serve_ltn(
     let mut api: Option<ApiLink> = match api_port {
         Some(port) => {
             let link = ApiLink::start(port, &wtn, edo, &file, started)?;
+            link.hub.set_play(play_settings(&params, &profile));
             let _ = log_tx.try_send(format!("API: http://127.0.0.1:{port}/api/setup (this machine only)"));
             Some(link)
         }
@@ -643,6 +701,28 @@ pub fn cmd_serve_ltn(
                     let _ = log_tx.try_send(format!("layout: switching to {name} failed: {e:#}"));
                 }
             }
+        }
+        // The API changed how strokes become velocity and pressure. A new aftertouch mode
+        // ends notes by other rules: what sounds is released first, so nothing hangs.
+        if let Some(changes) = api.as_mut().map(|a| std::mem::take(&mut a.play_requests)).filter(|c| !c.is_empty()) {
+            let mut mode_changed = false;
+            for c in &changes {
+                mode_changed |= apply_play(&mut params, &mut profile, c);
+            }
+            if mode_changed {
+                for m in modules.values_mut() {
+                    m.release_all(&mut midi);
+                }
+            }
+            if let Some(a) = api.as_ref() {
+                a.hub.set_play(play_settings(&params, &profile));
+            }
+            let _ = log_tx.try_send(format!(
+                "play: velocity {} ({}), aftertouch {}",
+                profile.name(),
+                params.velocity_source.name(),
+                params.aftertouch_mode.name()
+            ));
         }
         // `xentool boards` asked for another order of the modules (and/or another pinning):
         // the modules that move stop sounding, then show and play their new board.
@@ -960,6 +1040,28 @@ mod tests {
         let free = vec![("C".to_string(), 4u8)];
         assert_eq!(reassign_modules(&mut modules, &mut boards, &free, &mut midi, |_, _, _, _| {}).unwrap().len(), 1);
         assert_eq!(boards.keys().copied().collect::<Vec<_>>(), vec![0, 1, 4]);
+    }
+
+    #[test]
+    fn play_settings_are_published_and_changed() {
+        let mut p = key_params(&OpenxenSettings::default());
+        let mut profile = VelocityProfile::Linear;
+        let s = play_settings(&p, &profile);
+        assert_eq!((s.velocity_source.as_str(), s.aftertouch_mode.as_str(), s.velocity_profile.as_str()), ("speed", "off", "linear"));
+        assert_eq!(s.velocity_profiles.len(), 5);
+        assert!(s.aftertouch_modes.contains(&"depth".to_string()));
+
+        // a curve and the velocity source: notes go on sounding
+        let c = crate::api::PlayChange { velocity_profile: Some("gamma=1.6".into()), velocity_source: Some("depth".into()), ..Default::default() };
+        assert!(!apply_play(&mut p, &mut profile, &c));
+        assert_eq!((profile.name(), p.velocity_source), ("gamma=1.6".to_string(), VelocitySource::Depth));
+        // another aftertouch mode: the caller releases what sounds
+        let c = crate::api::PlayChange { aftertouch_mode: Some("depth".into()), press_threshold: Some(0.2), ..Default::default() };
+        assert!(apply_play(&mut p, &mut profile, &c));
+        assert_eq!((p.aftertouch_mode, p.press_threshold), (AftertouchMode::Depth, 0.2));
+        assert_eq!(play_settings(&p, &profile).aftertouch_mode, "depth");
+        // the same mode again is no change
+        assert!(!apply_play(&mut p, &mut profile, &c));
     }
 
     #[test]
