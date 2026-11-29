@@ -224,6 +224,10 @@ s.waitForBoot({
     SynthDef(\pianoMaster, { |amp=1|
         var sig = In.ar(0, 2);
         sig = sig * amp.lag(0.05);
+        // the patch is quiet (a hard stroke ~ -40 dBFS at amp 1..6), so the studio may raise amp a
+        // lot; with held drones that can pass full scale. The limiter only acts above -0.5 dBFS;
+        // 2 ms lookahead adds no delay a player notices.
+        sig = Limiter.ar(sig, 0.944, 0.002);
         ReplaceOut.ar(0, sig);
     }).add;
 
