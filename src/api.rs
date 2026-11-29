@@ -33,6 +33,12 @@
 //!                             [[t_us, board, key, value], ..]}`, oldest first; t_us and now_us
 //!                             on the same clock. Kept only as they are sent; empty on a
 //!                             backend that does not record them (only openxen so far)
+//! - `POST /api/replay`        recorded playing played back as key presses: `{"on": [{"board",
+//!                             "key", "velocity" | "speed"+"depth", "ms"}], "off": [[board, key]],
+//!                             "pressure": [{"board", "key", "value"}]}`. Sounds through the layout
+//!                             like a press, publishes `key` events and records the pressure; a raw
+//!                             stroke (speed, depth) gets its velocity from the touch settings in
+//!                             force now. 501 on a backend without it (only openxen so far)
 //! - `GET  /api/play`          how strokes become velocity and pressure (`PlaySettings`:
 //!                             velocity source and curve, aftertouch mode, speeds, press
 //!                             depth) with the choices there are. 501 on a backend that cannot
@@ -222,6 +228,13 @@ pub struct KeyEvent {
     /// 1..127 for `on`, 0 for `off`.
     pub velocity: u8,
     pub pitch: i32,
+    /// The raw stroke behind `velocity`, on `on` from backends that measure it (openxen):
+    /// peak key speed in travel per second and deepest travel 0..1 during the velocity window.
+    /// Logged so a replay can apply other touch settings (`/api/replay`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +268,69 @@ pub enum Command {
     Boards { assign: Vec<(String, u8)>, pins: Option<Vec<(String, u8)>> },
     /// Change how strokes become velocity and pressure (`POST /api/play`), checked already.
     Play(PlayChange),
+    /// Recorded playing played back as key presses (`POST /api/replay`), checked already.
+    Replay(Replay),
+}
+
+/// A recorded note-on to play back. Its strength is either `velocity` as recorded, or the raw
+/// stroke (`speed`, `depth`), which the serve loop turns into a velocity with the touch
+/// settings in force now, exactly as for a key press.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayOn {
+    pub board: u8,
+    pub key: u8,
+    #[serde(default)]
+    pub velocity: Option<u8>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub depth: Option<f32>,
+    /// Release after this long if no `off` comes (a safety net; a replay sends its offs).
+    #[serde(default)]
+    pub ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayPressure {
+    pub board: u8,
+    pub key: u8,
+    pub value: u8,
+}
+
+/// One batch of a replay: releases first, then note-ons, then pressure values.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replay {
+    #[serde(default)]
+    pub on: Vec<ReplayOn>,
+    #[serde(default)]
+    pub off: Vec<(u8, u8)>,
+    #[serde(default)]
+    pub pressure: Vec<ReplayPressure>,
+}
+
+pub fn parse_replay(body: &[u8]) -> Result<Replay, String> {
+    let r: Replay = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if r.on.is_empty() && r.off.is_empty() && r.pressure.is_empty() {
+        return Err("nothing to play: give on, off or pressure".into());
+    }
+    for n in &r.on {
+        match (n.velocity, n.speed, n.depth) {
+            (Some(v), _, _) if !(1..=127).contains(&v) => return Err(format!("velocity {v} is not 1..127")),
+            (Some(_), _, _) => {}
+            (None, Some(s), Some(d)) if s >= 0.0 && (0.0..=1.0).contains(&d) => {}
+            _ => return Err(format!("note-on of board {} key {}: give velocity, or speed (>= 0) and depth (0..1)", n.board, n.key)),
+        }
+        if n.ms.is_some_and(|ms| ms > 60_000) {
+            return Err("ms is at most 60000".into());
+        }
+    }
+    if let Some(p) = r.pressure.iter().find(|p| p.value > 127) {
+        return Err(format!("pressure {} is not 0..127", p.value));
+    }
+    Ok(r)
 }
 
 /// How the keyboard turns strokes into velocity and pressure, with the choices there are;
@@ -541,6 +617,8 @@ struct Inner {
     reassign: Mutex<Option<u8>>,
     /// The play settings, if this backend can change them while serving.
     play: Mutex<Option<PlaySettings>>,
+    /// This backend plays recorded strokes back as key presses (`/api/replay`).
+    replay: Mutex<bool>,
     /// Pressure (aftertouch) values as sent to the synth: (µs since the hub started, board,
     /// key, value). Written from the serve loop with `try_lock` only, never waited for.
     pressure: Mutex<VecDeque<(u64, u8, u8, u8)>>,
@@ -567,6 +645,7 @@ impl ApiHub {
             layouts: Mutex::new(LayoutState::default()),
             reassign: Mutex::new(None),
             play: Mutex::new(None),
+            replay: Mutex::new(false),
             pressure: Mutex::new(VecDeque::new()),
             started: Instant::now(),
             setup: Mutex::new(Arc::new(setup)),
@@ -611,6 +690,19 @@ impl ApiHub {
             reassigned(&current, assign, max).map_err(|e| (400, e))?;
         }
         if self.queue(cmd) { Ok(()) } else { Err((503, "serve loop has stopped".into())) }
+    }
+
+    /// This backend can play recorded strokes back as key presses (`POST /api/replay`);
+    /// without this call the endpoint answers 501.
+    pub fn allow_replay(&self) {
+        *self.inner.replay.lock().unwrap() = true;
+    }
+
+    fn request_replay(&self, r: Replay) -> Result<(), (u16, String)> {
+        if !*self.inner.replay.lock().unwrap() {
+            return Err((501, format!("the {} backend cannot play recorded strokes back", self.setup().backend)));
+        }
+        if self.queue(Command::Replay(r)) { Ok(()) } else { Err((503, "serve loop has stopped".into())) }
     }
 
     /// A pressure value went to the synth for (board, key). Called from the serve loop: never
@@ -821,6 +913,11 @@ impl TimedNotes {
         self.keyed.insert(key, (ch, note, ms.map(|ms| now + Duration::from_millis(ms as u64))));
     }
 
+    /// The (channel, note) a layout key sounds now, if it does.
+    pub fn sounding(&self, key: (u8, u8)) -> Option<(u8, u8)> {
+        self.keyed.get(&key).map(|v| (v.0, v.1))
+    }
+
     pub fn key_off(&mut self, key: (u8, u8), midi: &mut impl MidiSink) {
         if let Some((ch, note, _)) = self.keyed.remove(&key) {
             midi.send3([0x80 | ch, note, 0]);
@@ -980,6 +1077,19 @@ fn handle(request: &rouille::Request, hub: &ApiHub) -> Response {
                 },
             }
         }
+        ("POST", "/api/replay") => {
+            let body = match body_of(request) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            match parse_replay(&body) {
+                Err(e) => bad_request(&e),
+                Ok(r) => match hub.request_replay(r) {
+                    Ok(()) => Response::json(&serde_json::json!({ "ok": true })),
+                    Err((status, e)) => Response::json(&serde_json::json!({ "error": e })).with_status_code(status),
+                },
+            }
+        }
         ("GET", "/api/pressure") => {
             let seconds = request.get_param("seconds").and_then(|s| s.parse::<f64>().ok()).unwrap_or(10.0);
             Response::json(&hub.pressure_json(seconds))
@@ -1129,7 +1239,7 @@ mod tests {
         let (hub, _rx) = ApiHub::new(build_setup("openxen", &g, "x", 31, &cells(&[0, 1]), &[0, 1]));
         let none = Duration::ZERO;
         assert_eq!(hub.events(None, none), Events { next: 0, missed: false, events: vec![] });
-        let on = |board, key| KeyEvent { t_us: 5, board, key, kind: KeyKind::On, velocity: 90, pitch: 40 };
+        let on = |board, key| KeyEvent { t_us: 5, board, key, kind: KeyKind::On, velocity: 90, pitch: 40, speed: None, depth: None };
         hub.publish_key(&on(0, 3));
         hub.publish_key(&on(1, 4));
         assert_eq!(hub.held(), vec![(0, 3), (1, 4)]);
@@ -1164,7 +1274,7 @@ mod tests {
         let h2 = hub.clone();
         let presser = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
-            h2.publish_key(&KeyEvent { t_us: 1, board: 0, key: 9, kind: KeyKind::On, velocity: 64, pitch: 100 });
+            h2.publish_key(&KeyEvent { t_us: 1, board: 0, key: 9, kind: KeyKind::On, velocity: 64, pitch: 100 , speed: None, depth: None });
         });
         let t = Instant::now();
         let e = hub.events(Some(0), Duration::from_secs(10));
@@ -1178,7 +1288,7 @@ mod tests {
         let g = geometry_by_name("lumatone", 1).unwrap();
         let (hub, _rx) = ApiHub::new(build_setup("openxen", &g, "x", 31, &cells(&[0]), &[0]));
         for i in 0..(EVENT_LOG as u64 + 10) {
-            hub.publish_key(&KeyEvent { t_us: i, board: 0, key: 1, kind: KeyKind::On, velocity: 1, pitch: 0 });
+            hub.publish_key(&KeyEvent { t_us: i, board: 0, key: 1, kind: KeyKind::On, velocity: 1, pitch: 0 , speed: None, depth: None });
         }
         let e = hub.events(Some(5), Duration::ZERO);
         assert!(e.missed);
@@ -1209,7 +1319,7 @@ mod tests {
         assert!(matches!(ureq::get(&url("/api/events?after=x")).call(), Err(ureq::Error::Status(400, _))));
 
         assert_eq!(get("/api/events")["next"], 0);
-        hub.publish_key(&KeyEvent { t_us: 1, board: 0, key: 9, kind: KeyKind::On, velocity: 64, pitch: 100 });
+        hub.publish_key(&KeyEvent { t_us: 1, board: 0, key: 9, kind: KeyKind::On, velocity: 64, pitch: 100 , speed: None, depth: None });
         let e = get("/api/events?after=0&wait_ms=2000");
         assert_eq!(e["next"], 1);
         assert_eq!((e["events"][0]["key"].as_u64(), e["events"][0]["kind"].as_str()), (Some(9), Some("on")));
@@ -1304,6 +1414,29 @@ mod tests {
         assert!(parse_midi(br#"{"notes":[{"channel":17,"note":76}]}"#).is_err());
         assert!(parse_midi(br#"{"notes":[{"channel":10,"note":200}]}"#).unwrap_err().contains("note"));
         assert!(parse_midi(br#"{}"#).is_err());
+    }
+
+    #[test]
+    fn replays_are_checked_refused_without_a_backend_and_queued_with_one() {
+        assert!(parse_replay(br#"{}"#).unwrap_err().contains("nothing to play"));
+        assert!(parse_replay(br#"{"on":[{"board":0,"key":3}]}"#).unwrap_err().contains("give velocity"));
+        assert!(parse_replay(br#"{"on":[{"board":0,"key":3,"velocity":0}]}"#).is_err());
+        assert!(parse_replay(br#"{"on":[{"board":0,"key":3,"speed":20,"depth":1.5}]}"#).is_err());
+        assert!(parse_replay(br#"{"pressure":[{"board":0,"key":3,"value":200}]}"#).is_err());
+        assert!(parse_replay(br#"{"on":[{"board":0,"key":3,"velocity":40,"colour":1}]}"#).is_err());
+        let ok = parse_replay(br#"{"on":[{"board":0,"key":3,"speed":20.5,"depth":0.9,"ms":800}],"off":[[1,2]],"pressure":[{"board":0,"key":3,"value":90}]}"#).unwrap();
+        assert_eq!((ok.on[0].speed, ok.off[0], ok.pressure[0].value), (Some(20.5), (1, 2), 90));
+
+        let g = crate::geometry::geometry_by_name("lumatone", 1).unwrap();
+        let (hub, commands) = ApiHub::new(build_setup("openxen", &g, "x", 31, &cells(&[0]), &[0]));
+        let port = spawn(hub.clone(), 0).unwrap();
+        let post = |body: &str| ureq::post(&format!("http://127.0.0.1:{port}/api/replay")).send_string(body);
+        let body = r#"{"on":[{"board":0,"key":3,"velocity":64}]}"#;
+        assert!(matches!(post(body), Err(ureq::Error::Status(501, _))), "a backend that cannot replay says so");
+        hub.allow_replay();
+        assert!(matches!(post(r#"{"on":[{"board":0,"key":3}]}"#), Err(ureq::Error::Status(400, _))));
+        post(body).unwrap();
+        assert!(matches!(commands.try_recv().unwrap(), Command::Replay(r) if r.on[0].velocity == Some(64)));
     }
 
     #[test]

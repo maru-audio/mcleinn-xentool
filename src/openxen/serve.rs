@@ -347,6 +347,8 @@ struct ApiLink {
     boards_request: Option<BoardsRequest>,
     /// Changes of the play settings the API asked for, in order; the serve loop takes them.
     play_requests: Vec<crate::api::PlayChange>,
+    /// Recorded strokes to play back as key presses, in order; the serve loop takes them.
+    replay_requests: Vec<crate::api::Replay>,
 }
 
 struct BoardsRequest {
@@ -362,9 +364,10 @@ impl ApiLink {
         let (hub, rx) = crate::api::ApiHub::new(crate::api::build_setup("openxen", &geometry, &layout, edo, &cells, &[]));
         hub.set_layout_file(file);
         hub.allow_reassign(MAX_BOARDS);
+        hub.allow_replay();
         let port = crate::api::spawn(hub.clone(), port)?;
         eprintln!("xentool API: listening on http://127.0.0.1:{port}/ (this machine only)");
-        Ok(Self { hub, rx, geometry, cells, layout, edo, pitch_offset: wtn.pitch_offset, started, overlay: Default::default(), notes: Default::default(), layout_request: None, boards_request: None, play_requests: Vec::new() })
+        Ok(Self { hub, rx, geometry, cells, layout, edo, pitch_offset: wtn.pitch_offset, started, overlay: Default::default(), notes: Default::default(), layout_request: None, boards_request: None, play_requests: Vec::new(), replay_requests: Vec::new() })
     }
 
     /// Another layout was loaded: new key description, and the overlay (which belonged to
@@ -390,6 +393,12 @@ impl ApiLink {
     }
 
     fn key_event(&self, board: u8, key: usize, kind: crate::api::KeyKind, velocity: u8, ch: u8, note: u8) {
+        self.key_event_stroke(board, key, kind, velocity, ch, note, None);
+    }
+
+    /// A key event with the raw stroke behind its velocity: (peak speed, deepest travel).
+    #[allow(clippy::too_many_arguments)]
+    fn key_event_stroke(&self, board: u8, key: usize, kind: crate::api::KeyKind, velocity: u8, ch: u8, note: u8, stroke: Option<(f32, f32)>) {
         self.hub.publish_key(&crate::api::KeyEvent {
             t_us: self.started.elapsed().as_micros() as u64,
             board,
@@ -397,6 +406,8 @@ impl ApiLink {
             kind,
             velocity,
             pitch: ch as i32 * self.edo + note as i32 + self.pitch_offset,
+            speed: stroke.map(|s| (s.0 * 1000.0).round() / 1000.0),
+            depth: stroke.map(|s| (s.1 * 10000.0).round() / 10000.0),
         });
     }
 
@@ -435,6 +446,7 @@ impl ApiLink {
                 Command::Layout { name } => self.layout_request = Some(name),
                 Command::Boards { assign, pins } => self.boards_request = Some(BoardsRequest { assign, pins }),
                 Command::Play(change) => self.play_requests.push(change),
+                Command::Replay(r) => self.replay_requests.push(r),
                 Command::Midi { notes } => {
                     for n in &notes {
                         self.notes.raw_on(n, Instant::now(), midi);
@@ -471,18 +483,59 @@ impl ApiLink {
     }
 }
 
+/// Play one batch of recorded strokes back as key presses (`/api/replay`): through the layout,
+/// with key events for API clients and the pressure recorded, as real presses are. A raw stroke
+/// gets its velocity from the touch settings in force now (`stroke_velocity`, as a press does).
+#[allow(clippy::too_many_arguments)]
+fn apply_replay(a: &mut ApiLink, r: &crate::api::Replay, wtn: &Wtn, boards: &BTreeMap<u8, Arc<str>>, p: &KeyParams,
+                profile: &VelocityProfile, midi: &mut impl crate::api::MidiSink) {
+    use crate::api::KeyKind;
+    for &(b, k) in &r.off {
+        if let Some((ch, note)) = a.notes.sounding((b, k)) {
+            a.notes.key_off((b, k), midi);
+            a.key_event(b, k as usize, KeyKind::Off, 0, ch, note);
+        }
+    }
+    let now = Instant::now();
+    for n in &r.on {
+        if !boards.contains_key(&n.board) {
+            continue;
+        }
+        let Some(cell) = wtn.cell(n.board, n.key as usize).filter(|c| c.chan != 0) else { continue };
+        let (ch, note) = (cell.chan.saturating_sub(1).min(15), cell.key & 0x7F);
+        let stroke = n.speed.zip(n.depth);
+        let velocity = match (n.velocity, stroke) {
+            (Some(v), _) => v,
+            (None, Some((speed, depth))) => crate::openxen::keys::stroke_velocity(depth, speed, p, profile),
+            _ => continue,
+        };
+        // the key still sounds from the replay: released first, as a new press would
+        if let Some((oc, on)) = a.notes.sounding((n.board, n.key)) {
+            a.key_event(n.board, n.key as usize, KeyKind::Off, 0, oc, on);
+        }
+        a.notes.key_on((n.board, n.key), ch, note, velocity, n.ms, now, midi);
+        a.key_event_stroke(n.board, n.key as usize, KeyKind::On, velocity, ch, note, stroke);
+    }
+    for pr in &r.pressure {
+        if let Some((ch, note)) = a.notes.sounding((pr.board, pr.key)) {
+            midi.send3([0xA0 | ch, note, pr.value & 0x7F]);
+            a.hub.record_pressure(pr.board, pr.key, pr.value & 0x7F);
+        }
+    }
+}
+
 /// Map one key action to MIDI. Note-on resolves the layout cell (board, key) at press
 /// time; note-off and pressure use what was resolved, so a layout change mid-note cannot
 /// leave hanging notes.
 fn apply(action: Action, m: &mut Module, key: usize, wtn: &Wtn, midi: &mut MidiOut, api: Option<&ApiLink>) {
     match action {
-        Action::NoteOn { velocity } => {
+        Action::NoteOn { velocity, peak, peak_speed } => {
             if let Some(cell) = wtn.cell(m.board, key).filter(|c| c.chan != 0) {
                 let ch = cell.chan.saturating_sub(1).min(15);
                 midi.send([0x90 | ch, cell.key & 0x7F, velocity & 0x7F]);
                 m.sounding[key] = Some((ch, cell.key & 0x7F));
                 if let Some(a) = api {
-                    a.key_event(m.board, key, crate::api::KeyKind::On, velocity & 0x7F, ch, cell.key & 0x7F);
+                    a.key_event_stroke(m.board, key, crate::api::KeyKind::On, velocity & 0x7F, ch, cell.key & 0x7F, Some((peak_speed, peak)));
                 }
             }
         }
@@ -723,6 +776,15 @@ pub fn cmd_serve_ltn(
                 params.velocity_source.name(),
                 params.aftertouch_mode.name()
             ));
+        }
+        // Recorded strokes played back as key presses (`/api/replay`).
+        if let Some(a) = api.as_mut() {
+            if !a.replay_requests.is_empty() {
+                let batches = std::mem::take(&mut a.replay_requests);
+                for r in &batches {
+                    apply_replay(a, r, &wtn, &boards, &params, &profile, &mut midi);
+                }
+            }
         }
         // `xentool boards` asked for another order of the modules (and/or another pinning):
         // the modules that move stop sounding, then show and play their new board.
@@ -1062,6 +1124,45 @@ mod tests {
         assert_eq!(play_settings(&p, &profile).aftertouch_mode, "depth");
         // the same mode again is no change
         assert!(!apply_play(&mut p, &mut profile, &c));
+    }
+
+    #[test]
+    fn recorded_strokes_play_back_as_key_presses() {
+        let wtn = parse_wtn("Edo=31\nPitchOffset=62\n[Board0]\nKey_5=10\nChan_5=2\nCol_5=FF8000\nKey_6=12\nChan_6=2\nCol_6=FF8000\nKey_7=3\nChan_7=0\nCol_7=000000\n").unwrap();
+        let mut a = ApiLink::start(0, &wtn, 31, std::path::Path::new("31ET-test.otn"), Instant::now()).unwrap();
+        let boards: BTreeMap<u8, Arc<str>> = [(0u8, Arc::<str>::from("S0"))].into_iter().collect();
+        let p = key_params(&OpenxenSettings::default());
+        let profile = VelocityProfile::Linear;
+        let mut midi: Vec<[u8; 3]> = Vec::new();
+        let start = a.hub.events(None, Duration::ZERO).next;
+        let on = |key, velocity: Option<u8>, speed: Option<f32>, depth: Option<f32>, board| crate::api::ReplayOn { board, key, velocity, speed, depth, ms: None };
+        let r = crate::api::Replay {
+            on: vec![
+                on(5, Some(70), None, None, 0),
+                on(6, None, Some(30.0), Some(0.8), 0),
+                on(7, Some(50), None, None, 0), // a key without a note
+                on(5, Some(50), None, None, 3), // a board that is not there
+            ],
+            off: vec![],
+            pressure: vec![crate::api::ReplayPressure { board: 0, key: 5, value: 99 }, crate::api::ReplayPressure { board: 0, key: 9, value: 50 }],
+        };
+        apply_replay(&mut a, &r, &wtn, &boards, &p, &profile, &mut midi);
+        let raw_velocity = crate::openxen::keys::stroke_velocity(0.8, 30.0, &p, &profile);
+        assert_eq!(midi, vec![[0x91, 10, 70], [0x91, 12, raw_velocity], [0xA1, 10, 99]], "notes through the layout, pressure only on a sounding key");
+        let ev = a.hub.events(Some(start), Duration::ZERO).events;
+        let ons: Vec<(u64, u64, Option<f64>)> = ev
+            .iter()
+            .filter(|e| e["kind"] == "on")
+            .map(|e| (e["key"].as_u64().unwrap(), e["velocity"].as_u64().unwrap(), e.get("speed").and_then(|v| v.as_f64())))
+            .collect();
+        assert_eq!(ons, vec![(5, 70, None), (6, raw_velocity as u64, Some(30.0))], "key events, the raw stroke with them");
+        assert_eq!(a.hub.held(), vec![(0, 5), (0, 6)], "they count as held keys");
+        assert_eq!(a.hub.pressure_json(5.0)["samples"].as_array().unwrap().len(), 1, "the pressure is recorded like a real one");
+        // releases: note-off and a key event; a key that does not sound is ignored
+        midi.clear();
+        apply_replay(&mut a, &crate::api::Replay { off: vec![(0, 5), (0, 9)], ..Default::default() }, &wtn, &boards, &p, &profile, &mut midi);
+        assert_eq!(midi, vec![[0x81, 10, 0]]);
+        assert_eq!(a.hub.held(), vec![(0, 6)]);
     }
 
     #[test]

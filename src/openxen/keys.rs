@@ -66,9 +66,11 @@ impl Default for KeyParams {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
-    NoteOn { velocity: u8 },
+    /// `peak`: deepest travel (0..1) and `peak_speed`: fastest travel per second during the
+    /// velocity window - the raw stroke, logged so a replay can apply other touch settings.
+    NoteOn { velocity: u8, peak: f32, peak_speed: f32 },
     NoteOff,
     Pressure { value: u8 },
 }
@@ -189,16 +191,8 @@ impl KeyMachine {
                     return None;
                 }
                 if now_us.saturating_sub(*started_us) >= p.velocity_window_us {
-                    let raw = if p.aftertouch_mode == AftertouchMode::Depth {
-                        depth_level(*peak, p)        // start from the depth: a note can swell from silence
-                    } else {
-                        match p.velocity_source {
-                            VelocitySource::Speed => *peak_speed / p.velocity_speed_max.max(0.001),
-                            VelocitySource::Depth => *peak,
-                        }
-                    };
-                    let shaped = profile.apply(raw.clamp(0.0, 1.0));
-                    let velocity = (shaped * 126.0).round().clamp(0.0, 126.0) as u8 + 1;
+                    let velocity = stroke_velocity(*peak, *peak_speed, p, profile);
+                    let (stroke_peak, stroke_speed) = (*peak, *peak_speed);
                     self.state = State::Held {
                         peak: *peak,
                         peak_speed: *peak_speed,
@@ -207,7 +201,7 @@ impl KeyMachine {
                         since_us: now_us,
                         last_sent_us: now_us,
                     };
-                    return Some(Action::NoteOn { velocity });
+                    return Some(Action::NoteOn { velocity, peak: stroke_peak, peak_speed: stroke_speed });
                 }
                 None
             }
@@ -276,6 +270,23 @@ const DEPTH_PRESSURE_MIN_US: u64 = 4_000;
 const DEPTH_PRESSURE_DEADBAND: u32 = 2;
 
 /// Travel above the press threshold, 0 at the threshold .. 1 at the bottom.
+/// The note-on velocity (1..127) of a stroke: its deepest travel and peak speed, measured as
+/// the touch settings say (velocity source, curve, speed for the hardest stroke; in aftertouch
+/// mode "depth" always from the depth). The one place this is computed: key presses and
+/// replays of recorded strokes (`/api/replay`) agree.
+pub fn stroke_velocity(peak: f32, peak_speed: f32, p: &KeyParams, profile: &VelocityProfile) -> u8 {
+    let raw = if p.aftertouch_mode == AftertouchMode::Depth {
+        depth_level(peak, p) // start from the depth: a note can swell from silence
+    } else {
+        match p.velocity_source {
+            VelocitySource::Speed => peak_speed / p.velocity_speed_max.max(0.001),
+            VelocitySource::Depth => peak,
+        }
+    };
+    let shaped = profile.apply(raw.clamp(0.0, 1.0));
+    (shaped * 126.0).round().clamp(0.0, 126.0) as u8 + 1
+}
+
 fn depth_level(travel: f32, p: &KeyParams) -> f32 {
     ((travel - p.press_threshold) / (1.0 - p.press_threshold).max(0.001)).clamp(0.0, 1.0)
 }
@@ -305,7 +316,54 @@ mod tests {
     }
 
     fn velocity_of(actions: &[(u64, Action)]) -> u8 {
-        actions.iter().find_map(|(_, a)| match a { Action::NoteOn { velocity } => Some(*velocity), _ => None }).unwrap()
+        actions.iter().find_map(|(_, a)| match a { Action::NoteOn { velocity, .. } => Some(*velocity), _ => None }).unwrap()
+    }
+
+    #[test]
+    fn note_on_carries_the_raw_stroke_and_replays_to_the_same_velocity() {
+        // whatever the settings, stroke_velocity(peak, peak_speed) of the logged stroke gives the
+        // velocity the key gave: a replay with unchanged settings sounds the same
+        let settings = [
+            KeyParams::default(),
+            KeyParams { velocity_source: VelocitySource::Depth, ..KeyParams::default() },
+            KeyParams { aftertouch_mode: AftertouchMode::Depth, press_threshold: 0.1, ..KeyParams::default() },
+        ];
+        for p in settings {
+            for (ms, profile) in [(4.0, VelocityProfile::Linear), (12.0, VelocityProfile::Log { k: 12.0 }), (30.0, VelocityProfile::Gamma { gamma: 1.6 })] {
+                let mut m = KeyMachine::default();
+                let acts = run(&mut m, &p, 0, 60_000, strike(ms));
+                let (velocity, peak, peak_speed) = acts
+                    .iter()
+                    .find_map(|(_, a)| match a {
+                        Action::NoteOn { velocity, peak, peak_speed } => Some((*velocity, *peak, *peak_speed)),
+                        _ => None,
+                    })
+                    .expect("a note");
+                assert!(peak > 0.0 && peak_speed > 0.0, "the raw stroke is carried: {peak} {peak_speed}");
+                // run() steps with the linear curve, so only that one's velocity is the key's own
+                if matches!(profile, VelocityProfile::Linear) {
+                    assert_eq!(stroke_velocity(peak, peak_speed, &p, &profile), velocity, "{p:?} {ms}");
+                }
+                // with any curve, the logged stroke replays to what the key machine gives with that curve
+                assert_eq!(stroke_velocity(peak, peak_speed, &p, &profile), velocity_with(&p, &profile, ms), "{p:?} {ms}");
+            }
+        }
+        // a faster stroke measured by speed gives a higher velocity than a slower one
+        let p = KeyParams::default();
+        assert!(stroke_velocity(0.5, 40.0, &p, &VelocityProfile::Linear) > stroke_velocity(0.5, 10.0, &p, &VelocityProfile::Linear));
+    }
+
+    /// The velocity a key gives for a strike of `ms` to full travel with `profile`, through the key machine.
+    fn velocity_with(p: &KeyParams, profile: &VelocityProfile, ms: f32) -> u8 {
+        let mut m = KeyMachine::default();
+        let mut t = 0;
+        loop {
+            if let Some(Action::NoteOn { velocity, .. }) = m.step(t, strike(ms)(t), p, profile) {
+                return velocity;
+            }
+            t += SCAN_US;
+            assert!(t < 200_000, "no note");
+        }
     }
 
     #[test]
@@ -322,7 +380,7 @@ mod tests {
             let ms = t as f32 / 1000.0;
             if ms < 20.0 { 0.045 * ms } else if ms < 100.0 { 0.90 } else { (0.90 - 0.0012 * (ms - 100.0)).max(0.0) }
         });
-        let vels: Vec<u8> = acts.iter().filter_map(|(_, a)| match a { Action::NoteOn { velocity } => Some(*velocity), _ => None }).collect();
+        let vels: Vec<u8> = acts.iter().filter_map(|(_, a)| match a { Action::NoteOn { velocity, .. } => Some(*velocity), _ => None }).collect();
         assert!(vels.len() >= 5, "expected a staircase of notes, got {vels:?}");
         assert!(vels.windows(2).skip(1).all(|w| w[1] < w[0]), "velocities should fall while lifting: {vels:?}");
         assert!(matches!(acts.last(), Some((_, Action::NoteOff))), "{acts:?}");
@@ -549,7 +607,7 @@ mod tests {
         let mut t = 0;
         while t <= 30_000 {
             if (t / SCAN_US) % 2 == 0 {
-                if let Some(Action::NoteOn { velocity }) = m.step(t, strike(20.0)(t), &p, &VelocityProfile::Linear) {
+                if let Some(Action::NoteOn { velocity, .. }) = m.step(t, strike(20.0)(t), &p, &VelocityProfile::Linear) {
                     v = Some(velocity);
                 }
             }

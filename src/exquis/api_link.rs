@@ -290,6 +290,8 @@ impl ApiLink {
             kind: if on { KeyKind::On } else { KeyKind::Off },
             velocity: if on { bytes[2] } else { 0 },
             pitch,
+            speed: None,
+            depth: None,
         });
     }
 
@@ -337,7 +339,7 @@ impl ApiLink {
                     });
                 }
                 // refused by the hub (501): fixed board order; play settings not over the API
-                Command::Boards { .. } | Command::Play(_) => {}
+                Command::Boards { .. } | Command::Play(_) | Command::Replay(_) => {}
                 Command::Midi { notes } => {
                     if tunings.is_some() {
                         for n in &notes {

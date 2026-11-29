@@ -224,6 +224,8 @@ impl ApiLink {
             kind,
             velocity,
             pitch: out_ch as i32 * self.edo + note as i32 + self.pitch_offset,
+            speed: None,
+            depth: None,
         });
     }
 
@@ -247,7 +249,7 @@ impl ApiLink {
                 }
                 Command::Layout { name } => self.layout_request = Some(name),
                 // refused by the hub (501): fixed board order; play settings not over the API
-                Command::Boards { .. } | Command::Play(_) => {}
+                Command::Boards { .. } | Command::Play(_) | Command::Replay(_) => {}
                 Command::Midi { notes } => {
                     for n in &notes {
                         self.notes.raw_on(n, now, midi);
