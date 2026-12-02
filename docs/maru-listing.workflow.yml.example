@@ -1,0 +1,43 @@
+# Inactive template: GitHub does not load workflows from docs/.
+# See docs/publishing-on-maru.md before enabling.
+name: Publish xentool on Maru
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .maru/listing.json
+      - docs/maru-guide.md
+      - scripts/publish-maru.mjs
+      - maru.config.json
+      - package.json
+      - package-lock.json
+      - .github/workflows/maru-listing.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maru-xentool-listing
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.repository == 'mcleinn/xentool' && vars.MARU_LISTING_ENABLED != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Validate and publish the current main listing
+        env:
+          MARU_TOKEN: ${{ secrets.MARU_TOKEN }}
+        run: npm run maru:publish

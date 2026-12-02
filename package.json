@@ -1,0 +1,13 @@
+{
+  "name": "xentool-listing-tools",
+  "private": true,
+  "description": "Optional development tools for the xentool Maru listing",
+  "scripts": {
+    "maru:check": "maru listing check",
+    "maru:publish": "npm run maru:check && node scripts/publish-maru.mjs",
+    "maru:status": "maru firmware-status xentool"
+  },
+  "devDependencies": {
+    "maruaudio": "0.0.11"
+  }
+}

@@ -1,11 +1,13 @@
 # xentool
 
-A microtonal-tuning bridge for two expressive MIDI controllers:
+A microtonal-tuning bridge for expressive controllers:
 
 - **Exquis** — Intuitive Instruments' 61-pad MPE hex grid (single or multi-board).
 - **Wooting** — analog gaming keyboards repurposed as a velocity- and
   pressure-sensitive isomorphic controller (the [xenwooting](https://github.com/mcleinn/xenwooting)
   use case).
+- **[OpenXen](https://github.com/mcleinn/openxen)** — an experimental backend for
+  the DIY keyboard's five 56-key Hall-effect modules; see [OpenXen setup](#openxen-backend).
 
 Plug the controller into your computer, point xentool at a layout file
 (`.xtn` or `.wtn`), and any MIDI synth on the other end plays in any
@@ -896,3 +898,15 @@ xentool --help
 
 Issues, bug reports, feature requests:
 <https://github.com/mcleinn/xentool/issues>.
+
+## Maru listing and OpenXen hardware
+
+[xentool on Maru](https://maru.audio/firmwares/@mcleinn/xentool) lists this
+computer-hosted controller app alongside the compatible
+[OpenXen hardware](https://maru.audio/hardware/@mcleinn/openxen).
+Visit [Maru](https://maru.audio) or its [publishing page](https://maru.audio/publish)
+for the platform's publishing entry points.
+
+The optional [publishing guide](docs/publishing-on-maru.md) explains the listing
+file and `npm run maru:publish`. An inactive CI template is included for owners
+who choose to automate updates.

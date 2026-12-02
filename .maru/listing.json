@@ -1,0 +1,38 @@
+{
+  "format": "maru-listing/v1",
+  "listings": [
+    {
+      "family": "firmwares",
+      "slug": "xentool",
+      "name": "xentool",
+      "summary": "A computer-hosted microtonal controller app for OpenXen, Exquis and Wooting, with tuning, expressive MIDI, layouts and LED feedback.",
+      "kind": "controller-app",
+      "readme": {
+        "path": "docs/maru-guide.md"
+      },
+      "firmware": {
+        "devices": [
+          {
+            "device": "hw-3723ca92-23f1-46c5-b9f3-7d3fb04f1051"
+          }
+        ]
+      },
+      "links": {
+        "homepage": "https://github.com/mcleinn/xentool",
+        "repository": "https://github.com/mcleinn/xentool",
+        "documentation": "https://github.com/mcleinn/xentool/blob/main/README.md#openxen-backend"
+      },
+      "credits": [
+        {
+          "github": "mcleinn",
+          "role": "owner"
+        }
+      ]
+    }
+  ],
+  "display": {
+    "readme": true,
+    "media": false,
+    "mirror": false
+  }
+}
